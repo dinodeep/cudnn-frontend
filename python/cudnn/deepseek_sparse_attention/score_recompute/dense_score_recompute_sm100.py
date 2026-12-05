@@ -275,16 +275,10 @@ class DenseScoreRecomputeSm100(ScoreKernelSm100):
         mDenom = cute.make_tensor(mDenom.iterator, cute.select(mDenom.layout, mode=Denom_transpose))
 
         # --- Grid and kernel dispatch (CLC persistent scheduling) ---
-        # Grid sized using max_seqlen_q for varlen so persistent scheduling
-        # can iterate over per-batch tiles up to the longest sequence.
-        seqlen_q_static = max_seqlen_q if const_expr(is_varlen) else cute.size(mQ.shape[0]) // self.qhead_per_kvhead
-        num_m_blocks = cute.ceil_div(seqlen_q_static * self.qhead_per_kvhead, self.m_block_size)
+        total_q = cute.size(mQ.shape[0]) // self.qhead_per_kvhead
+        seqlen_q_static = max_seqlen_q if const_expr(is_varlen) else total_q
         batch_size = cute.size(mCuSeqlensQ.shape[0]) - 1 if const_expr(is_varlen) else cute.size(mQ.shape[3])
-        tile_sched_params = utils.ClcDynamicPersistentTileSchedulerParams(
-            (num_m_blocks, 1, batch_size),
-            (*self.cluster_shape_mn, 1),
-        )
-        grid_dim = utils.ClcDynamicPersistentTileScheduler.get_grid_shape(tile_sched_params)
+        tile_sched_params, grid_dim = self._tile_scheduler(seqlen_q_static, batch_size, total_q if const_expr(is_varlen) else None)
         self.kernel(
             mQ,
             mK,
@@ -518,19 +512,12 @@ class DenseScoreRecomputeSm100(ScoreKernelSm100):
                 rows_per_thread = cute.ceil_div(self.m_block_size, self.WARP_SIZE)
                 lane_id = tidx % self.WARP_SIZE
 
+                seq_hint = Int32(0)
                 while work_tile.is_valid_tile:
-                    m_block_sched = work_tile.tile_idx[0]
-                    batch_idx = work_tile.tile_idx[2]
-                    seqlen = SeqlenInfoCls(batch_idx)
-                    q_causal_offset = Int32(0) if const_expr(mQCausalOffsets is None) else mQCausalOffsets[batch_idx]
-                    num_m_blocks_cur = cute.ceil_div(
-                        seqlen.seqlen_q * self.qhead_per_kvhead,
-                        self.m_block_size,
-                    )
-                    is_valid_m_block = m_block_sched < num_m_blocks_cur
+                    is_valid_m_block, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets, seq_hint)
+                    seq_hint = batch_idx
 
                     if is_valid_m_block:
-                        m_block = num_m_blocks_cur - Int32(1) - m_block_sched
                         num_n_blocks_compute = self._dense_compute_n_blocks(
                             m_block,
                             seqlen.seqlen_q,
@@ -618,19 +605,12 @@ class DenseScoreRecomputeSm100(ScoreKernelSm100):
 
                 s_empty_phase_bits = Int32((1 << self.num_tmem_slots) - 1)
                 K_mma_state = make_pipeline_state(PipelineUserType.Consumer, self.kv_stage)
+                seq_hint = Int32(0)
                 while work_tile.is_valid_tile:
-                    m_block_sched = work_tile.tile_idx[0]
-                    batch_idx = work_tile.tile_idx[2]
-                    seqlen = SeqlenInfoCls(batch_idx)
-                    q_causal_offset = Int32(0) if const_expr(mQCausalOffsets is None) else mQCausalOffsets[batch_idx]
-                    num_m_blocks_cur = cute.ceil_div(
-                        seqlen.seqlen_q * self.qhead_per_kvhead,
-                        self.m_block_size,
-                    )
-                    is_valid_m_block = m_block_sched < num_m_blocks_cur
+                    is_valid_m_block, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets, seq_hint)
+                    seq_hint = batch_idx
 
                     if is_valid_m_block:
-                        m_block = num_m_blocks_cur - Int32(1) - m_block_sched
                         num_n_blocks_compute = self._dense_compute_n_blocks(
                             m_block,
                             seqlen.seqlen_q,
@@ -719,19 +699,12 @@ class DenseScoreRecomputeSm100(ScoreKernelSm100):
         if warp_group_idx == 1:
             s_full_phase_bits = Int32(0)
             reduce_phase = Int32(0)
+            seq_hint = Int32(0)
             while work_tile.is_valid_tile:
-                m_block_sched = work_tile.tile_idx[0]
-                batch_idx = work_tile.tile_idx[2]
-                seqlen = SeqlenInfoCls(batch_idx)
-                q_causal_offset = Int32(0) if const_expr(mQCausalOffsets is None) else mQCausalOffsets[batch_idx]
-                num_m_blocks_cur = cute.ceil_div(
-                    seqlen.seqlen_q * self.qhead_per_kvhead,
-                    self.m_block_size,
-                )
-                is_valid_m_block = m_block_sched < num_m_blocks_cur
+                is_valid_m_block, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets, seq_hint)
+                seq_hint = batch_idx
 
                 if is_valid_m_block:
-                    m_block = num_m_blocks_cur - Int32(1) - m_block_sched
                     num_n_blocks_compute = self._dense_compute_n_blocks(
                         m_block,
                         seqlen.seqlen_q,
