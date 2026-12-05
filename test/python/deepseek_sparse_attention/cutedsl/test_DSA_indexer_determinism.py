@@ -247,6 +247,34 @@ class TestDSAIndexerBackward:
         backward_reference(samples[0], actual, "sparse")
         check_batch(samples, lambda inputs: backward_run(inputs, "sparse", torch.float32))
 
+    def test_dense_ragged_batch(self):
+        # Interior and trailing empty sequences, as in a THD batch with a static sequence capacity.
+        queries, keys = (17, 0, 40, 3, *[0] * 40), 256
+        samples = {i: backward_sample("dense", queries=q, keys=keys, seed=20261104 + i) for i, q in enumerate(queries) if q}
+        expected = {i: backward_run(sample, "dense", torch.float32) for i, sample in samples.items()}
+        live = list(samples.values())
+        inputs = {name: torch.cat([sample[name].squeeze(0) for sample in live]) for name in live[0] if name != "q_causal_offsets"}
+        inputs["q_causal_offsets"] = torch.tensor([int(samples[i]["q_causal_offsets"]) if i in samples else 0 for i in range(len(queries))]).int().cuda()
+        for name, lengths in (("cu_seqlens_q", queries), ("cu_seqlens_k", [keys if q else 0 for q in queries])):
+            inputs[name] = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], device="cuda", dtype=torch.int32)
+        total = sum(queries)
+        grads = {
+            "d_index_q": torch.full_like(inputs["index_q"], torch.nan),
+            "d_weights": torch.full_like(inputs["weights"], torch.nan),
+            "d_index_k": torch.full_like(inputs["index_k"], torch.nan, dtype=torch.float32),
+        }
+        grad_loss = torch.tensor(0.75, device="cuda", dtype=torch.float32)
+        DSA.dense_indexer_backward_wrapper(
+            **inputs, **grads, grad_loss=grad_loss, loss_coeff=float(total), sm_scale=SM_SCALE, max_seqlen_q=max(queries), max_seqlen_k=keys
+        )
+        start = start_k = 0
+        for i, result in expected.items():
+            q = queries[i]
+            actual = {name: grads[name][start : start + q].unsqueeze(0) for name in ("d_index_q", "d_weights")}
+            assert_bitwise(actual, {name: result[name] for name in actual}, f"packed sequence {i}")
+            torch.testing.assert_close(grads["d_index_k"][start_k : start_k + keys].unsqueeze(0), result["d_index_k"], rtol=1e-5, atol=1e-6)
+            start, start_k = start + q, start_k + keys
+
     @pytest.mark.parametrize("kind", ["sparse", "dense"])
     def test_zero_loss_gradient(self, kind):
         inputs = backward_sample(kind)

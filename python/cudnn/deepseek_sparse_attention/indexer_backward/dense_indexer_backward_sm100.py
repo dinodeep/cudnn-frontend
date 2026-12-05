@@ -105,6 +105,50 @@ def _tcgen05_fence_before_thread_sync(*, loc=None, ip=None):
     )
 
 
+@cute.jit
+def _packed_cta_to_seq(cta, mCuSeqlensQ, rows_per_cta: cutlass.Constexpr):
+    """``(sequence, CTA index within it)`` of CTA ``cta`` of a token-ordered varlen grid.
+
+    Sequence ``b`` starts at CTA ``P[b] = (cu_q[b] + b * (r - 1)) // r`` (``r`` query rows per CTA), so it owns
+    ``ceil(len_b / r)`` CTAs and the grid needs ``ceil((T_q + M * (r - 1)) / r)``, not ``ceil(max_seqlen_q / r) * M``
+    with M = ``len(cu_seqlens_q) - 1`` slots.  ``b`` is the last sequence with ``P[b] <= cta``: a binary search,
+    skipped for the CTAs of trailing empty slots.  CTAs past their sequence's rows map to an index the caller treats
+    as out of range, as on the (CTA, sequence) grid.
+    """
+    r = rows_per_cta
+    num_seqs = cute.size(mCuSeqlensQ.shape[0]) - 1
+    lo = Int32(0)
+    hi = Int32(num_seqs)
+    total_q = mCuSeqlensQ[num_seqs]
+    if cta * Int32(r) >= total_q:
+        if const_expr(r == 1):
+            # Every slot starts at or before ``cta``: the last one, out of range.
+            lo = hi - Int32(1)
+        else:
+            # P[b0] <= cta for b0 below; if slot b0 is empty, so is every later one, and any of them is out of range.
+            b0 = (cta * Int32(r) - total_q) // Int32(r - 1)
+            b0 = b0 if b0 < hi else hi - Int32(1)
+            if mCuSeqlensQ[b0] == total_q:
+                lo = b0
+                hi = b0 + Int32(1)
+    while hi - lo > Int32(1):
+        mid = (lo + hi) // Int32(2)
+        if (mCuSeqlensQ[mid] + mid * Int32(r - 1)) // Int32(r) <= cta:
+            lo = mid
+        else:
+            hi = mid
+    return lo, cta - (mCuSeqlensQ[lo] + lo * Int32(r - 1)) // Int32(r)
+
+
+def _varlen_grid(max_ctas_per_seq, num_seqs, total_q, rows_per_cta):
+    """``(grid_x, grid_y)``: the (CTA, sequence) grid, or the token-ordered one of :func:`_packed_cta_to_seq` as a
+    single row (``gridDim.y == 1``) when it is smaller.  Runtime extents, so a branch-free select; the quotient form
+    cannot overflow."""
+    num_packed = (total_q + num_seqs * (rows_per_cta - 1) + rows_per_cta - 1) // rows_per_cta
+    use_packed = Int32(num_packed // num_seqs < max_ctas_per_seq)
+    return max_ctas_per_seq + use_packed * (num_packed - max_ctas_per_seq), num_seqs - use_packed * (num_seqs - 1)
+
+
 DENOM_EPS = 1e-10
 CLIP_LOG_MIN = -100.0
 CLIP_PROB_MIN = math.exp(CLIP_LOG_MIN)
@@ -206,6 +250,11 @@ class ScoreGradDense:
         # Row stride along K dim — equals S_k (BSHD) or max_seqlen_k (THD).
         seqlen_k_pad = cute.size(mPredictRaw.shape[1])
 
+        # One CTA per query row: (S_q, B), or for THD per packed row when that grid is smaller.
+        grid_x, grid_y = max_seqlen_q, batch_size
+        if const_expr(is_varlen):
+            grid_x, grid_y = _varlen_grid(max_seqlen_q, batch_size, cute.size(mPredictRaw.shape[0]), 1)
+
         self.kernel_score_grad(
             mPredictRaw,
             mTargetRaw,
@@ -220,7 +269,7 @@ class ScoreGradDense:
             max_seqlen_q,
             max_seqlen_k,
         ).launch(
-            grid=(max_seqlen_q, batch_size, 1),
+            grid=(grid_x, grid_y, 1),
             block=[self.THREADS_PER_CTA, 1, 1],
             stream=stream,
         )
@@ -247,6 +296,9 @@ class ScoreGradDense:
         warp_id = tidx // self.WARP_SIZE
 
         is_varlen = const_expr(mCuSeqlensQ is not None)
+        if const_expr(is_varlen):
+            if cute.arch.grid_dim()[1] == 1:
+                batch_idx, seq_local = _packed_cta_to_seq(seq_local, mCuSeqlensQ, 1)
 
         q_offset, _k_offset, seqlen_q_b, seqlen_k_b = _seqlen_info(
             mCuSeqlensQ,
@@ -629,6 +681,10 @@ class DenseIndexerBackward2QGemmSm100:
             # mQ after transpose is (H, D, S_q, B); B is mode 3.
             batch_size = cute.size(mQ.shape[3])
         grid_q = (max_seqlen_q + 1) // 2  # ceil(max_seqlen_q / 2)
+        grid_y = batch_size
+        if const_expr(is_varlen):
+            # mQ after transpose is (H, D, T_q).
+            grid_q, grid_y = _varlen_grid(grid_q, batch_size, cute.size(mQ.shape[2]), 2)
 
         self.kernel_gemm_dense_2q(
             mQ_q0_tma,
@@ -665,7 +721,7 @@ class DenseIndexerBackward2QGemmSm100:
             tma_atom_dQ_q1,
             sdQ_epi_layout,
         ).launch(
-            grid=(grid_q, batch_size, 1),
+            grid=(grid_q, grid_y, 1),
             block=[self.THREADS_PER_CTA, 1, 1],
             cluster=[1, 1, 1],
             stream=stream,
@@ -715,6 +771,9 @@ class DenseIndexerBackward2QGemmSm100:
         batch_idx = cute.arch.block_idx()[1]
 
         is_varlen = const_expr(mCuSeqlensQ is not None)
+        if const_expr(is_varlen):
+            if cute.arch.grid_dim()[1] == 1:
+                batch_idx, seq_idx = _packed_cta_to_seq(seq_idx, mCuSeqlensQ, 2)
 
         # Per-batch offsets / lengths.
         # BSHD: q_offset=k_offset=0; lengths static (S_q / S_k).
